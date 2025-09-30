@@ -1,0 +1,7 @@
+streamlit
+pandas
+numpy
+Pillow
+yfinance>=0.2.40
+altair
+streamlit-drawable-canvas
