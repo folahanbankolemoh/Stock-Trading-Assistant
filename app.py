@@ -1,6 +1,7 @@
 import io
 import datetime as dt
 from datetime import timedelta
+
 import numpy as np
 import pandas as pd
 from PIL import Image
@@ -10,36 +11,35 @@ import streamlit as st
 try:
     import yfinance as yf
     YF_OK = True
-except Exception:
+except ModuleNotFoundError:
     YF_OK = False
 
 # Optional: Altair for nicer charts (with markers)
 try:
     import altair as alt
     ALTAIR_OK = True
-except Exception:
+except ModuleNotFoundError:
     ALTAIR_OK = False
 
 # Optional: drawable canvas to click highs/lows on a screenshot
 try:
     from streamlit_drawable_canvas import st_canvas
     CANVAS_OK = True
-except Exception:
+except ModuleNotFoundError:
     CANVAS_OK = False
 
-st.set_page_config(page_title="Bias & FVG Trade Helper", page_icon="📊", layout="wide")
-st.title("📊 Bias & FVG Trade Helper (Prototype)")
-
-st.write("""
-This **prototype** asks for a stock ticker and five chart screenshots, then:
-1) Pulls **4H** data and detects **FVGs**; shows **swing highs/lows** on the 4H chart.
-2) Classifies each uploaded screenshot as **bullish / bearish / neutral** (and explains why).
-3) Pulls **5-minute** intraday to auto-mark **premarket High/Low** (04:00–09:30 ET).  
-   Or, lets you **click High/Low on your premarket screenshot** for a visual mark.
-""")
+st.set_page_config(page_title="TradeWins AI", page_icon="📈", layout="wide")
+st.title("TradeWins AI")
+st.caption("Educational tool. Heuristics only. Not trading advice.")
 
 with st.expander("Disclaimer"):
-    st.warning("Educational prototype. Heuristics only — not trading advice. Screenshots must use clear red/green candles.")
+    st.warning("Educational prototype. Heuristics only. Not trading advice.")
+
+st.write(
+    "Upload up to five chart screenshots and enter a ticker. "
+    "TradeWins AI will analyze screenshot bias, detect 4H FVGs, compute premarket high and low, "
+    "and let you ask questions in a chat box (news, earnings, screenshots, FVGs, premarket levels)."
+)
 
 # -------------------------------
 # Sidebar parameters (screenshot classifier)
@@ -53,14 +53,28 @@ neutral_band = st.sidebar.slider("Neutral band %", 0, 50, 10, 1)
 # -------------------------------
 # Helpers
 # -------------------------------
-def classify_image(img: Image.Image,
-                   downsample_factor: int = 6,
-                   brightness_floor: int = 40,
-                   diff_margin: int = 35,
-                   neutral_band_pct: int = 10):
-    """Very simple color-dominance heuristic over a downsampled image."""
+def classify_image(
+    img: Image.Image,
+    downsample_factor: int = 6,
+    brightness_floor: int = 40,
+    diff_margin: int = 35,
+    neutral_band_pct: int = 10,
+    crop_top_pct: float = 0.10,
+    crop_bottom_pct: float = 0.10,
+):
+    """
+    Color-dominance heuristic.
+    Crops top/bottom to reduce chart UI text impact.
+    """
     if img.mode != "RGB":
         img = img.convert("RGB")
+
+    w, h = img.size
+    top = int(h * crop_top_pct)
+    bottom = int(h * (1.0 - crop_bottom_pct))
+    if bottom > top + 10:
+        img = img.crop((0, top, w, bottom))
+
     w, h = img.size
     new_size = (max(1, w // downsample_factor), max(1, h // downsample_factor))
     small = img.resize(new_size, Image.BILINEAR)
@@ -91,16 +105,15 @@ def classify_image(img: Image.Image,
     details = {
         "red_pixels": red,
         "green_pixels": green,
-        "pct_green": (100 * green / total) if total else 0
+        "pct_green": (100.0 * green / total) if total else 0.0,
     }
     return verdict, confidence, details, small
 
-def detect_fvgs_4h(df4h: pd.DataFrame, lookback=300):
+def detect_fvgs_4h(df4h: pd.DataFrame, lookback: int = 300):
     """
-    Very simple FVG heuristic over triplets (c1, c2, c3):
-    - Bullish FVG if c1.high < c3.low and middle candle is large body (|close-open| > 0.5 * ATR)
-    - Bearish FVG if c1.low > c3.high and middle candle is large body
-    Returns list of dicts with kind ('bullish'/'bearish'), gap_top, gap_bottom, middle_time.
+    Simple 3-candle FVG heuristic:
+    - Bullish FVG if c1.high < c3.low and middle candle body > 0.5 * ATR(14)
+    - Bearish FVG if c1.low  > c3.high and middle candle body > 0.5 * ATR(14)
     """
     out = []
     if df4h is None or len(df4h) < 30:
@@ -108,52 +121,57 @@ def detect_fvgs_4h(df4h: pd.DataFrame, lookback=300):
 
     d = df4h.tail(lookback).copy()
 
-    # Compute simple ATR(14)
     tr = np.maximum.reduce([
-        d['High'] - d['Low'],
-        (d['High'] - d['Close'].shift()).abs(),
-        (d['Low'] - d['Close'].shift()).abs()
+        d["High"] - d["Low"],
+        (d["High"] - d["Close"].shift()).abs(),
+        (d["Low"] - d["Close"].shift()).abs(),
     ])
     atr = pd.Series(tr).rolling(14, min_periods=1).mean().values
 
-    opens = d['Open'].values
-    closes = d['Close'].values
-    highs = d['High'].values
-    lows = d['Low'].values
+    opens = d["Open"].values
+    closes = d["Close"].values
+    highs = d["High"].values
+    lows = d["Low"].values
     idx = d.index.to_list()
 
     for i in range(2, len(d)):
-        h1, l1 = highs[i-2], lows[i-2]
-        h2, l2 = highs[i-1], lows[i-1]
+        h1, l1 = highs[i - 2], lows[i - 2]
         h3, l3 = highs[i], lows[i]
-        body2 = abs(closes[i-1] - opens[i-1])
-        atr2 = atr[i-1] if i-1 < len(atr) else body2
-        big_middle = body2 > 0.5 * atr2  # heuristic threshold
+        body2 = abs(closes[i - 1] - opens[i - 1])
+        atr2 = atr[i - 1] if i - 1 < len(atr) else body2
+        big_middle = body2 > 0.5 * atr2
         if not big_middle:
             continue
-        # Bullish FVG: gap between c1.high and c3.low
+
         if h1 < l3:
-            out.append({"kind": "bullish", "gap_top": float(l3), "gap_bottom": float(h1), "middle_time": idx[i-1]})
-        # Bearish FVG: gap between c3.high and c1.low
+            out.append({
+                "kind": "bullish",
+                "gap_top": float(l3),
+                "gap_bottom": float(h1),
+                "middle_time": idx[i - 1],
+            })
         if l1 > h3:
-            out.append({"kind": "bearish", "gap_top": float(l1), "gap_bottom": float(h3), "middle_time": idx[i-1]})
+            out.append({
+                "kind": "bearish",
+                "gap_top": float(l1),
+                "gap_bottom": float(h3),
+                "middle_time": idx[i - 1],
+            })
     return out
 
 def alignment(biases):
     vals = [b for b in biases if b in ("Bullish", "Bearish")]
-    if len(vals) < len(biases):  # some neutral
+    if len(vals) < len(biases):
         return "Mixed/Neutral"
     if len(set(vals)) == 1:
         return vals[0]
     return "Mixed/Neutral"
 
 def normalize_ohlc_columns(df: pd.DataFrame) -> pd.DataFrame:
-    """Coerce yfinance output to single-level OHLCV with tz-naive index."""
     if df is None or df.empty:
         return df
     df = df.copy()
 
-    # If columns are MultiIndex (e.g., ('AAPL','Open')), flatten to last element like 'Open'
     if hasattr(df.columns, "levels") and len(getattr(df.columns, "levels", [])) > 1:
         flat = []
         for c in df.columns:
@@ -163,20 +181,18 @@ def normalize_ohlc_columns(df: pd.DataFrame) -> pd.DataFrame:
                 flat.append(str(c))
         df.columns = flat
 
-    # Normalize case and trim
     df.columns = [str(c).strip().title() for c in df.columns]
 
-    # Ensure datetime index and drop timezone (resample needs tz-naive)
     df.index = pd.to_datetime(df.index)
     if getattr(df.index, "tz", None) is not None:
         df.index = df.index.tz_convert(None)
     return df
 
 def fetch_4h_and_fvg(ticker: str):
-    """Download 60m, force flat columns, resample to 4H, compute FVGs."""
     df4h, fvg_info = None, []
     if not YF_OK:
         return df4h, fvg_info, "Install yfinance to enable 4H FVG detection."
+
     try:
         end = dt.datetime.now()
         start = end - dt.timedelta(days=120)
@@ -187,10 +203,10 @@ def fetch_4h_and_fvg(ticker: str):
             interval="60m",
             prepost=True,
             auto_adjust=False,
-            actions=False,          # avoid dividend/split extra cols
-            group_by="column",      # force flat columns (no MultiIndex)
+            actions=False,
+            group_by="column",
             progress=False,
-            threads=False,          # more deterministic
+            threads=False,
         )
         if df is None or df.empty:
             return None, [], "No data returned from Yahoo."
@@ -198,16 +214,15 @@ def fetch_4h_and_fvg(ticker: str):
         df = normalize_ohlc_columns(df)
         required = {"Open", "High", "Low", "Close", "Volume"}
         if not required.issubset(df.columns):
-            # as a last resort, attempt a lowercase map check
             aliases = {c.lower(): c for c in df.columns}
-            missing = [k for k in ["open","high","low","close","volume"] if k not in aliases]
+            missing = [k for k in ["open", "high", "low", "close", "volume"] if k not in aliases]
             if missing:
-                return None, [], f"Yahoo returned unexpected columns; need {required}, got {set(df.columns)}"
+                return None, [], f"Yahoo returned unexpected columns. Got: {set(df.columns)}"
 
         df4h = (
             df.resample("4H")
-              .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
-              .dropna()
+            .agg({"Open": "first", "High": "max", "Low": "min", "Close": "last", "Volume": "sum"})
+            .dropna()
         )
         fvg_info = detect_fvgs_4h(df4h)
         return df4h, fvg_info, None
@@ -215,14 +230,10 @@ def fetch_4h_and_fvg(ticker: str):
         return None, [], f"Yahoo data fetch failed: {e}"
 
 def last_trading_day_premarket_hl(ticker: str):
-    """
-    Pull 5-minute data for the last few days and compute the last trading day's
-    premarket (04:00–09:30 America/New_York) high/low. Returns (df5, day, pre_hi, pre_lo, warn).
-    """
     if not YF_OK:
         return None, None, None, None, "Install yfinance to enable premarket HL."
+
     try:
-        # Pull ~7 days of 5-minute data to be safe
         end = dt.datetime.now()
         start = end - timedelta(days=7)
         df5 = yf.download(
@@ -242,23 +253,19 @@ def last_trading_day_premarket_hl(ticker: str):
 
         df5 = normalize_ohlc_columns(df5)
 
-        # Convert index to America/New_York for accurate premarket filtering
         idx = pd.to_datetime(df5.index)
         if getattr(idx, "tz", None) is None:
             idx = idx.tz_localize("UTC")
         idx_ny = idx.tz_convert("America/New_York")
         df5.index = idx_ny
 
-        # Determine the last trading day in data (NY date)
         last_day = df5.index.date.max()
 
-        # Premarket window 04:00–09:30 of that day
         day_mask = df5.index.date == last_day
         time_mask = (df5.index.time >= dt.time(4, 0)) & (df5.index.time <= dt.time(9, 30))
         pre = df5.loc[day_mask & time_mask]
 
         if pre.empty:
-            # Try previous day (e.g., if last_day is weekend/holiday)
             prev_day = last_day - timedelta(days=1)
             day_mask = df5.index.date == prev_day
             pre = df5.loc[day_mask & time_mask]
@@ -272,16 +279,47 @@ def last_trading_day_premarket_hl(ticker: str):
     except Exception as e:
         return None, None, None, None, f"Intraday fetch failed: {e}"
 
+def get_news(ticker: str, limit: int = 8):
+    if not YF_OK:
+        return []
+    try:
+        t = yf.Ticker(ticker)
+        raw = t.news or []
+        items = []
+        for x in raw[:limit]:
+            items.append({
+                "title": x.get("title"),
+                "publisher": x.get("publisher"),
+                "link": x.get("link"),
+                "published": x.get("providerPublishTime"),
+            })
+        return items
+    except Exception:
+        return []
+
+def get_earnings_dates(ticker: str, limit: int = 6):
+    if not YF_OK:
+        return []
+    try:
+        t = yf.Ticker(ticker)
+        df = t.get_earnings_dates(limit=limit)
+        if df is None or df.empty:
+            return []
+        return df.reset_index().to_dict(orient="records")
+    except Exception:
+        return []
+
 # -------------------------------
 # Inputs
 # -------------------------------
 ticker = st.text_input("Enter stock ticker (e.g., AAPL, NVDA):").strip().upper()
+labels = ["Premarket", "4H", "1H", "15M", "5M"]
+
 colu = st.columns(5)
-labels = ["Premarket (screenshot)", "4H (screenshot)", "1H (screenshot)", "15M (screenshot)", "5M (screenshot)"]
 uploads = []
 for i, lab in enumerate(labels):
-    with colu[i % 5]:
-        uploads.append(st.file_uploader(lab, type=["png","jpg","jpeg","webp"], key=f"up_{i}"))
+    with colu[i]:
+        uploads.append(st.file_uploader(f"{lab} screenshot", type=["png", "jpg", "jpeg", "webp"], key=f"up_{i}"))
 
 # -------------------------------
 # Fetch 4H data & FVGs
@@ -295,7 +333,7 @@ if ticker:
         st.info(warn_4h)
 
 # -------------------------------
-# Process screenshots (+ reasons)
+# Process screenshots
 # -------------------------------
 results = []
 premarket_img_for_canvas = None
@@ -308,76 +346,73 @@ if any(uploads):
             results.append({"label": labels[i], "bias": "Missing", "confidence": 0.0, "reason": "No image provided."})
             continue
 
-        img = Image.open(uf)
-        bias, conf, details, small = classify_image(
-            img,
+        uploaded_img = Image.open(uf)
+        bias, conf, details, _small = classify_image(
+            uploaded_img,
             downsample_factor=downsample,
             brightness_floor=brightness_floor,
             diff_margin=diff_margin,
-            neutral_band_pct=neutral_band
+            neutral_band_pct=neutral_band,
         )
         reason = {
-            "Bullish": "More green pixels than red → buyers dominant.",
-            "Bearish": "More red pixels than green → sellers dominant.",
-            "Neutral": "Greens and reds are balanced."
+            "Bullish": "More green than red.",
+            "Bearish": "More red than green.",
+            "Neutral": "Greens and reds are balanced.",
         }[bias]
 
         results.append({
             "label": labels[i],
             "bias": bias,
-            "confidence": conf,
+            "confidence": float(conf),
             "details": details,
-            "reason": reason
+            "reason": reason,
         })
 
-        with grid[i % 5]:
-            st.image(img, caption=f"{labels[i]} — {bias} ({conf:.2f})", use_container_width=True)
+        with grid[i]:
+            st.image(uploaded_img, caption=f"{labels[i]}: {bias} ({conf:.2f})", use_container_width=True)
             st.write(reason)
 
         if i == 0:
-            premarket_img_for_canvas = img
-
-    st.caption("Quick defs: **Bullish** = buyers push price up (green > red). **Bearish** = sellers push price down (red > green).")
+            premarket_img_for_canvas = uploaded_img
 
 # -------------------------------
-# 4H Fair Value Gaps + swing highs/lows chart
+# 4H FVG + swings chart
 # -------------------------------
-st.subheader("4H Fair Value Gaps (from Yahoo Finance)")
+st.subheader("4H Fair Value Gaps (Yahoo Finance)")
 if ticker and df4h is not None and len(df4h) > 0:
     d4 = df4h.copy().reset_index().rename(columns={"index": "Datetime"})
-    # Local swing pivots using a centered window
     win = 5
     d4["is_high"] = d4["High"] == d4["High"].rolling(win, center=True).max()
-    d4["is_low"]  = d4["Low"]  == d4["Low"].rolling(win, center=True).min()
+    d4["is_low"] = d4["Low"] == d4["Low"].rolling(win, center=True).min()
 
     if ALTAIR_OK:
         base = alt.Chart(d4).mark_line().encode(
             x="Datetime:T",
             y="Close:Q",
-            tooltip=["Datetime:T", "Open:Q", "High:Q", "Low:Q", "Close:Q", "Volume:Q"]
+            tooltip=["Datetime:T", "Open:Q", "High:Q", "Low:Q", "Close:Q", "Volume:Q"],
         )
         highs = alt.Chart(d4[d4["is_high"] == True]).mark_point(size=60, shape="triangle-up").encode(
-            x="Datetime:T", y="High:Q", tooltip=["Datetime:T","High:Q"]
+            x="Datetime:T", y="High:Q", tooltip=["Datetime:T", "High:Q"]
         )
         lows = alt.Chart(d4[d4["is_low"] == True]).mark_point(size=60, shape="triangle-down").encode(
-            x="Datetime:T", y="Low:Q", tooltip=["Datetime:T","Low:Q"]
+            x="Datetime:T", y="Low:Q", tooltip=["Datetime:T", "Low:Q"]
         )
         st.altair_chart(base + highs + lows, use_container_width=True)
     else:
         st.line_chart(df4h["Close"])
-        st.caption("(Install altair for highs/lows markers.)")
+        st.caption("Install altair for swing markers.")
 
     if fvg_info:
-        recent = fvg_info[-3:]
-        for f in recent:
-            st.write(f"- **{f['kind'].title()} FVG** around `{f['middle_time']}`: gap ≈ [{f['gap_bottom']:.2f}, {f['gap_top']:.2f}]")
+        st.write("Recent FVGs:")
+        for f in fvg_info[-3:]:
+            st.write(f"- {f['kind']} gap [{f['gap_bottom']:.2f}, {f['gap_top']:.2f}] near {f['middle_time']}")
     else:
-        st.write("No large middle-candle FVGs detected in the recent 4H data (by this heuristic).")
+        st.write("No large middle-candle FVGs detected (by this heuristic).")
 elif ticker:
     st.write("No 4H data to analyze.")
 
 # -------------------------------
-# Premarket H/L — Option A: auto from intraday data (recommended)
+# Premarket High/Low (auto)
 # -------------------------------
 st.subheader("Premarket High/Low")
 if ticker:
@@ -392,34 +427,32 @@ if ticker:
             base = alt.Chart(d5.loc[mask_day]).mark_line().encode(
                 x=alt.X("Datetime:T", title=f"{day_ny} (America/New_York)"),
                 y=alt.Y("Close:Q"),
-                tooltip=["Datetime:T", "Open:Q", "High:Q", "Low:Q", "Close:Q", "Volume:Q"]
+                tooltip=["Datetime:T", "Open:Q", "High:Q", "Low:Q", "Close:Q", "Volume:Q"],
             )
             layers = base
             if pre_hi is not None and pre_lo is not None:
-                hi_rule = alt.Chart(pd.DataFrame({"y":[pre_hi]})).mark_rule(strokeDash=[4,4]).encode(y="y:Q")
-                lo_rule = alt.Chart(pd.DataFrame({"y":[pre_lo]})).mark_rule(strokeDash=[4,4]).encode(y="y:Q")
-                labels = alt.Chart(pd.DataFrame({
-                    "y":[pre_hi, pre_lo],
-                    "label":[f"Premkt High {pre_hi:.2f}", f"Premkt Low {pre_lo:.2f}"]
+                hi_rule = alt.Chart(pd.DataFrame({"y": [pre_hi]})).mark_rule(strokeDash=[4, 4]).encode(y="y:Q")
+                lo_rule = alt.Chart(pd.DataFrame({"y": [pre_lo]})).mark_rule(strokeDash=[4, 4]).encode(y="y:Q")
+                lbl = alt.Chart(pd.DataFrame({
+                    "y": [pre_hi, pre_lo],
+                    "label": [f"Premarket High {pre_hi:.2f}", f"Premarket Low {pre_lo:.2f}"],
                 })).mark_text(dy=-8).encode(y="y:Q", text="label:N")
-                layers = base + hi_rule + lo_rule + labels
+                layers = base + hi_rule + lo_rule + lbl
             st.altair_chart(layers, use_container_width=True)
         elif not d5.loc[mask_day].empty:
             st.line_chart(d5.loc[mask_day].set_index("Datetime")["Close"])
             if pre_hi is not None and pre_lo is not None:
-                st.write(f"Premarket High: **{pre_hi:.2f}**, Low: **{pre_lo:.2f}**")
-        else:
-            st.write("No intraday data for the last session day.")
+                st.write(f"Premarket High: {pre_hi:.2f}  Premarket Low: {pre_lo:.2f}")
 
 # -------------------------------
-# Premarket H/L — Option B: manual marking on your screenshot
+# Manual markup (optional)
 # -------------------------------
 if premarket_img_for_canvas is not None:
     st.subheader("Premarket Screenshot Markup (Manual)")
     if not CANVAS_OK:
-        st.info("Install `streamlit-drawable-canvas` to mark highs/lows on the image: `pip install streamlit-drawable-canvas`")
+        st.info("Install streamlit-drawable-canvas: pip install streamlit-drawable-canvas")
     else:
-        st.write("Click **two points** on your premarket screenshot: the **High** and the **Low** (in that order).")
+        st.write("Click two points on the premarket screenshot: High then Low.")
         canvas_result = st_canvas(
             fill_color="rgba(255, 165, 0, 0.3)",
             stroke_width=3,
@@ -435,25 +468,101 @@ if premarket_img_for_canvas is not None:
         clicks = []
         if canvas_result.json_data is not None:
             for obj in canvas_result.json_data.get("objects", []):
-                if obj.get("type") == "circle":  # points are circles
+                if obj.get("type") == "circle":
                     clicks.append((obj.get("left", 0), obj.get("top", 0)))
+
         if len(clicks) >= 2:
             hi_xy, lo_xy = clicks[0], clicks[1]
-            st.success(f"Marked points → High @ (x={int(hi_xy[0])}, y={int(hi_xy[1])}), Low @ (x={int(lo_xy[0])}, y={int(lo_xy[1])})")
-            st.caption("These are **visual markers** on the image (pixels), not price values. Use the auto mode above for numeric H/L.")
+            st.success(f"Marked points: High (x={int(hi_xy[0])}, y={int(hi_xy[1])}), Low (x={int(lo_xy[0])}, y={int(lo_xy[1])})")
+            st.caption("These are pixel markers, not price values.")
 
 # -------------------------------
-# Decision helper
+# Bias alignment
 # -------------------------------
 if results:
     st.subheader("Bias Alignment")
     row = pd.DataFrame(results)
-    st.dataframe(row[["label","bias","confidence","reason"]], hide_index=True)
+    st.dataframe(row[["label", "bias", "confidence", "reason"]], hide_index=True)
     biases = [r["bias"] for r in results if r["bias"] != "Missing"]
     final = alignment(biases)
     if final in ("Bullish", "Bearish"):
-        st.success(f"All provided screenshots align: **{final}**. Consider the setup if it matches your plan.")
+        st.success(f"All provided screenshots align: {final}")
     else:
-        st.info("Screenshots do **not** fully align or some are missing/neutral. No trade suggestion.")
+        st.info("Screenshots do not fully align or some are missing or neutral.")
 
-st.caption("Prototype v0.5 • Heuristics only • yfinance used for FVG + premarket H/L (5m)")
+# -------------------------------
+# Chat box
+# -------------------------------
+st.subheader("Ask TradeWins AI")
+
+if "chat" not in st.session_state:
+    st.session_state.chat = [
+        {"role": "assistant", "content": "Ask about news, earnings, screenshots, FVGs, or premarket levels."}
+    ]
+
+for m in st.session_state.chat:
+    with st.chat_message(m["role"]):
+        st.write(m["content"])
+
+user_msg = st.chat_input("Example: get news, next earnings, summarize screenshots, latest FVGs")
+if user_msg:
+    st.session_state.chat.append({"role": "user", "content": user_msg})
+
+    text = user_msg.lower()
+    lines = []
+
+    if not ticker and ("news" in text or "earn" in text or "premarket" in text or "fvg" in text):
+        lines.append("Enter a ticker first.")
+    else:
+        if "news" in text or "headline" in text:
+            items = get_news(ticker)
+            if not items:
+                lines.append("No headlines returned.")
+            else:
+                lines.append("Recent headlines:")
+                for x in items:
+                    title = x.get("title") or "Untitled"
+                    pub = x.get("publisher") or "Unknown"
+                    lines.append(f"- {title} (source: {pub})")
+
+        if "earn" in text or "earnings" in text or "report" in text:
+            dates = get_earnings_dates(ticker)
+            if not dates:
+                lines.append("No earnings dates returned.")
+            else:
+                lines.append("Earnings entries:")
+                for d in dates[:3]:
+                    lines.append(f"- {d}")
+
+        if "screenshot" in text or "images" in text or "summarize" in text:
+            if not results:
+                lines.append("No screenshot results yet. Upload images first.")
+            else:
+                lines.append("Screenshot summary:")
+                for r in results:
+                    if r["bias"] == "Missing":
+                        continue
+                    lines.append(f"- {r['label']}: {r['bias']} ({r['confidence']:.2f})")
+
+        if "fvg" in text:
+            if not fvg_info:
+                lines.append("No recent 4H FVGs detected by this heuristic.")
+            else:
+                lines.append("Recent 4H FVGs:")
+                for f in fvg_info[-3:]:
+                    lines.append(f"- {f['kind']} gap [{f['gap_bottom']:.2f}, {f['gap_top']:.2f}] near {f['middle_time']}")
+
+        if "premarket" in text or "pre-market" in text:
+            _df5, day_ny, pre_hi, pre_lo, warn_pre = last_trading_day_premarket_hl(ticker)
+            if warn_pre:
+                lines.append(warn_pre)
+            elif pre_hi is not None and pre_lo is not None:
+                lines.append(f"Premarket levels for {day_ny}: high {pre_hi:.2f}, low {pre_lo:.2f}")
+
+    if not lines:
+        lines.append("Ask for news, earnings, screenshots, FVGs, or premarket levels.")
+
+    st.session_state.chat.append({"role": "assistant", "content": "\n".join(lines)})
+    st.rerun()
+
+st.caption("TradeWins AI prototype")
